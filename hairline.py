@@ -1,18 +1,47 @@
 """
 HAIRLINE - on-screen crosshair overlay (Windows)
 Run:   python hairline.py          (Python 3.8+ from python.org, no extra installs)
-Keys:  F8 = show / hide crosshair      F9 = quit
+Keys:  F8 = show / hide crosshair      F7 = next screen      F9 = quit
 Tip:   games must be in Borderless / Windowed mode for any overlay to show.
 Build .exe:  pip install pyinstaller  then  pyinstaller --onefile --noconsole hairline.py
 """
 import tkinter as tk
-from tkinter import colorchooser
-import json, os, sys, math, ctypes
+from tkinter import colorchooser, messagebox
+import json, os, sys, math, ctypes, subprocess, shutil
 
 WIN = sys.platform == "win32"
 KEY = "#010101"                      # transparent key colour
 CFG = os.path.join(os.path.expanduser("~"), ".hairline.json")
 BG, PANEL, PANEL2, LINE, TXT, MUT, ACC, HOT = "#14102a", "#1d1840", "#272052", "#3d3478", "#f0ecff", "#a9a1d6", "#00f0ff", "#ff3d8b"
+
+if WIN:  # real pixel coordinates on every screen
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+U = 1.0
+def px(n): return int(n * U)
+
+def monitors():
+    """[(left, top, width, height), ...] main screen first."""
+    out = []
+    if WIN:
+        try:
+            from ctypes import wintypes
+            cb_t = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wintypes.RECT), ctypes.c_void_p)
+            def cb(h, dc, r, lp):
+                rc = r.contents
+                out.append((rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top))
+                return 1
+            ctypes.windll.user32.EnumDisplayMonitors(None, None, cb_t(cb), 0)
+        except Exception:
+            out = []
+    out.sort(key=lambda m: (m[0] != 0 or m[1] != 0, m[0], m[1]))
+    return out
 
 # ---------------------------------------------------------------- shapes (100x100 space)
 def L(a, b, c, d): return ("l", a, b, c, d)
@@ -101,7 +130,7 @@ PRESETS = [
     ("Fine sniper", "sniper", 6, 1, 0, "#ffe14d"), ("Big halo", "circle", 14, 2, 1, "#39ff88"),
 ]
 SWATCH = ["#00f0ff", "#39ff88", "#ffe14d", "#ff8a3d", "#ff3d8b", "#b388ff", "#ffffff", "#ff4d4d"]
-DEFAULT = dict(type="classic", g=5, w=2, dot=False, col="#00f0ff", size=90, op=100, ol=1, ox=0, oy=0)
+DEFAULT = dict(type="classic", g=5, w=2, dot=False, col="#00f0ff", size=90, op=100, ol=1, ox=0, oy=0, mon=0, sc=False)
 
 # ---------------------------------------------------------------- painter
 def paint(cv, cx, cy, s):
@@ -170,8 +199,9 @@ class Overlay:
 
     def update(self, s):
         dim = int(s["size"] * 1.5) + 16
-        sw, sh = self.w.winfo_screenwidth(), self.w.winfo_screenheight()
-        x, y = (sw - dim) // 2 + int(s["ox"]), (sh - dim) // 2 + int(s["oy"])
+        mons = monitors() or [(0, 0, self.w.winfo_screenwidth(), self.w.winfo_screenheight())]
+        l, t, sw, sh = mons[int(s.get("mon", 0)) % len(mons)]
+        x, y = l + (sw - dim) // 2 + int(s["ox"]), t + (sh - dim) // 2 + int(s["oy"])
         self.w.geometry("%dx%d+%d+%d" % (dim, dim, x, y))
         self.cv.config(width=dim, height=dim)
         self.cv.delete("all")
@@ -195,8 +225,10 @@ class Overlay:
 # ---------------------------------------------------------------- app
 class App:
     def __init__(self):
+        global U
         self.root = tk.Tk()
         self.root.withdraw()
+        U = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
         self.S = dict(DEFAULT)
         try:
             self.S.update(json.load(open(CFG)))
@@ -245,8 +277,8 @@ class App:
         r = self.root
         r.title("Hairline - Crosshair Studio")
         r.configure(bg=BG)
-        r.geometry("1020x680")
-        r.minsize(900, 560)
+        r.geometry("%dx%d" % (min(px(1080), r.winfo_screenwidth() - 40), min(px(820), r.winfo_screenheight() - 80)))
+        r.minsize(px(940), px(560))
         r.deiconify()
         r.protocol("WM_DELETE_WINDOW", self.quit)
 
@@ -269,29 +301,32 @@ class App:
         for i, p in enumerate(PRESETS):
             f = tk.Frame(inner, bg=PANEL, highlightthickness=2, highlightbackground=LINE, cursor="hand2")
             f.grid(row=i // 4, column=i % 4, padx=6, pady=6)
-            cv = tk.Canvas(f, width=104, height=84, bg="#201a47", highlightthickness=0)
+            cv = tk.Canvas(f, width=px(104), height=px(84), bg="#201a47", highlightthickness=0)
             cv.pack(padx=6, pady=(6, 2))
-            paint(cv, 52, 42, dict(type=p[1], g=p[2], w=p[3], dot=bool(p[4]), col=p[5], size=74, op=100, ol=1))
+            paint(cv, px(52), px(42), dict(type=p[1], g=p[2], w=p[3], dot=bool(p[4]), col=p[5], size=px(74), op=100, ol=1))
             lb = tk.Label(f, text=p[0], bg=PANEL, fg=TXT, font=("Segoe UI", 10, "bold"))
             lb.pack(pady=(0, 6))
             for wdg in (f, cv, lb):
                 wdg.bind("<Button-1>", lambda e, p=p: self.pick(p))
             self.thumbs.append(f)
 
-        side = tk.Frame(r, bg=PANEL, width=330, highlightthickness=1, highlightbackground=LINE)
+        side = tk.Frame(r, bg=PANEL, width=px(350), highlightthickness=1, highlightbackground=LINE)
         side.pack(side="right", fill="y", padx=(8, 16), pady=16)
         side.pack_propagate(False)
         tk.Label(side, text="Customize", bg=PANEL, fg=TXT, font=("Segoe UI", 15, "bold")).pack(anchor="w", padx=16, pady=(14, 8))
-        self.pv = tk.Canvas(side, width=296, height=170, bg="#1b2b52", highlightthickness=0)
+        self.pv = tk.Canvas(side, width=px(316), height=px(130), bg="#1b2b52", highlightthickness=0)
         self.pv.pack(padx=16)
 
         self.sc = {}
         def slider(key, label, lo, hi, res):
-            s = tk.Scale(side, from_=lo, to=hi, resolution=res, orient="horizontal", label=label, bg=PANEL, fg=TXT,
-                         troughcolor=PANEL2, highlightthickness=0, activebackground=ACC, bd=0, length=296,
-                         command=lambda v, k=key: self.setv(k, float(v)))
-            s.set(self.S[key]); s.pack(padx=16, pady=0)
-            self.sc[key] = s
+            fr = tk.Frame(side, bg=PANEL)
+            fr.pack(fill="x", padx=16)
+            tk.Label(fr, text=label, bg=PANEL, fg=TXT, width=15, anchor="w", font=("Segoe UI", 9)).pack(side="left")
+            sc = tk.Scale(fr, from_=lo, to=hi, resolution=res, orient="horizontal", bg=PANEL, fg=TXT, troughcolor=PANEL2,
+                          highlightthickness=0, activebackground=ACC, bd=0, length=px(190), sliderlength=px(18),
+                          command=lambda v, k=key: self.setv(k, float(v)))
+            sc.set(self.S[key]); sc.pack(side="right")
+            self.sc[key] = sc
         slider("size", "Size", 30, 300, 1)
         slider("w", "Thickness", 1, 8, .5)
         slider("g", "Gap", 0, 24, 1)
@@ -310,15 +345,23 @@ class App:
         tk.Checkbutton(side, text="Center dot", variable=self.dv, bg=PANEL, fg=TXT, selectcolor=PANEL2, activebackground=PANEL,
                        activeforeground=TXT, command=lambda: self.setv("dot", self.dv.get())).pack(anchor="w", padx=16)
 
+        tk.Label(side, text="Show crosshair on", bg=PANEL, fg=TXT, font=("Segoe UI", 9)).pack(anchor="w", padx=16, pady=(6, 0))
+        self.scr = tk.Frame(side, bg=PANEL)
+        self.scr.pack(anchor="w", padx=16, pady=4)
+        self.build_screens()
         self.btn = tk.Button(side, text="SHOW ON SCREEN", bg=HOT, fg="white", activebackground=HOT, bd=0, cursor="hand2",
                              font=("Segoe UI", 13, "bold"), pady=10, command=self.toggle)
         self.btn.pack(fill="x", padx=16, pady=(10, 4))
-        self.st = tk.Label(side, text="F8 show / hide     F9 quit", bg=PANEL, fg=MUT, font=("Segoe UI", 9))
+        self.st = tk.Label(side, text="F8 show / hide     F7 next screen     F9 quit", bg=PANEL, fg=MUT, font=("Segoe UI", 9))
         self.st.pack()
+        tk.Button(side, text="Add Hairline to desktop", bg=PANEL2, fg=TXT, activebackground=LINE, activeforeground=TXT, bd=0,
+                  cursor="hand2", pady=6, command=self.shortcut).pack(fill="x", padx=16, pady=(8, 10))
 
-        self.f8 = self.f9 = False
+        self.f7 = self.f8 = self.f9 = False
         self.refresh()
         self.poll()
+        if WIN and not self.S.get("sc"):
+            r.after(700, self.ask_shortcut)
 
     # ---- behaviour
     def pick(self, p):
@@ -339,7 +382,7 @@ class App:
 
     def refresh(self):
         self.pv.delete("all")
-        paint(self.pv, 148, 85, dict(self.S, size=min(self.S["size"], 150)))
+        paint(self.pv, px(158), px(65), dict(self.S, size=min(self.S["size"], px(110))))
         for f, p in zip(self.thumbs, PRESETS):
             sel = (p[1] == self.S["type"] and p[5] == self.S["col"] and p[2] == self.S["g"] and p[3] == self.S["w"])
             f.configure(highlightbackground=ACC if sel else LINE)
@@ -350,25 +393,77 @@ class App:
         except Exception:
             pass
 
+    def build_screens(self):
+        for c in self.scr.winfo_children():
+            c.destroy()
+        mons = monitors() or [(0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight())]
+        if int(self.S["mon"]) >= len(mons):
+            self.S["mon"] = 0
+        for i, m in enumerate(mons):
+            on = i == int(self.S["mon"])
+            tk.Button(self.scr, text="Screen %d\n%dx%d" % (i + 1, m[2], m[3]), bg=ACC if on else PANEL2, fg="#000" if on else TXT,
+                      activebackground=ACC, bd=0, padx=10, pady=4, cursor="hand2", font=("Segoe UI", 9, "bold"),
+                      command=lambda i=i: self.set_mon(i)).pack(side="left", padx=(0, 6))
+
+    def set_mon(self, i):
+        self.S["mon"] = i
+        self.build_screens()
+        self.refresh()
+
+    def ask_shortcut(self):
+        self.S["sc"] = True
+        self.refresh()
+        if messagebox.askyesno("Hairline", "Add Hairline to your desktop and Start menu?", parent=self.root):
+            self.shortcut()
+
+    def shortcut(self):
+        if not WIN:
+            messagebox.showinfo("Hairline", "Desktop shortcuts are Windows only.", parent=self.root)
+            return
+        try:
+            if getattr(sys, "frozen", False):
+                home = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "Hairline")
+                os.makedirs(home, exist_ok=True)
+                target = os.path.join(home, "Hairline.exe")
+                if os.path.abspath(sys.executable).lower() != target.lower():
+                    shutil.copy2(sys.executable, target)
+                args = ""
+            else:
+                target = sys.executable.replace("python.exe", "pythonw.exe")
+                args = '"%s"' % os.path.abspath(__file__)
+            q = lambda v: v.replace("'", "''")
+            ps = ("$w=New-Object -ComObject WScript.Shell;"
+                  "foreach($d in @([Environment]::GetFolderPath('Desktop'),[Environment]::GetFolderPath('Programs'))){"
+                  "$s=$w.CreateShortcut((Join-Path $d 'Hairline.lnk'));"
+                  "$s.TargetPath='%s';$s.Arguments='%s';$s.WorkingDirectory='%s';$s.IconLocation='%s,0';$s.Save()}"
+                  % (q(target), q(args), q(os.path.dirname(target)), q(target)))
+            subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True, creationflags=0x08000000)
+            messagebox.showinfo("Hairline", "Done! Hairline is now on your desktop and in the Start menu.", parent=self.root)
+        except Exception as e:
+            messagebox.showerror("Hairline", "Couldn't create the shortcut:\n%s" % e, parent=self.root)
+
     def toggle(self):
         if self.ov.on:
             self.ov.hide()
             self.btn.configure(text="SHOW ON SCREEN", bg=HOT, activebackground=HOT)
-            self.st.configure(text="Crosshair is OFF     F8 show / hide     F9 quit")
+            self.st.configure(text="Crosshair is OFF     F8 show / hide     F7 next screen")
         else:
             self.ov.show(self.S)
             self.btn.configure(text="TURN OFF CROSSHAIR", bg="#e5173f", activebackground="#e5173f")
-            self.st.configure(text="Crosshair is ON     F8 hide     F9 quit")
+            self.st.configure(text="Crosshair is ON     F8 hide     F7 next screen")
 
     def poll(self):
         if WIN:
             g = ctypes.windll.user32.GetAsyncKeyState
-            d8, d9 = bool(g(0x77) & 0x8000), bool(g(0x78) & 0x8000)
+            d7, d8, d9 = bool(g(0x76) & 0x8000), bool(g(0x77) & 0x8000), bool(g(0x78) & 0x8000)
+            if d7 and not self.f7:
+                n = len(monitors()) or 1
+                self.set_mon((int(self.S["mon"]) + 1) % n)
             if d8 and not self.f8:
                 self.toggle()
             if d9 and not self.f9:
                 self.quit(); return
-            self.f8, self.f9 = d8, d9
+            self.f7, self.f8, self.f9 = d7, d8, d9
         if self.ov.on:
             self.ov.w.attributes("-topmost", True)
         self.root.after(40, self.poll)
